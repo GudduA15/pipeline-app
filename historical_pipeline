@@ -1,0 +1,375 @@
+"""
+acceldata_autosys_history_ingest.py
+
+Purpose:
+  - Read historical AutoSys job runs (via REST API or autorep)
+  - Create/ensure pipeline + jobs in Acceldata (acceldata-sdk)
+  - Replay historical runs as spans under a pipeline run, setting start/end and SUCCESS/FAILURE
+
+Adapt:
+  - Set AUTO SYS_* settings to your AMS endpoints/credentials.
+  - Set ACCELDATA_* settings for your ADOC (Acceldata) endpoint & keys.
+  - Tweak date ranges and job filters as needed.
+"""
+
+import os
+import time
+import math
+from datetime import datetime, timezone
+import requests
+import uuid
+import logging
+from dateutil import parser as date_parser
+
+# Acceldata SDK imports (per docs)
+from acceldata_sdk.torch_client import TorchClient
+from acceldata_sdk.models.pipeline import CreatePipeline, PipelineMetadata, PipelineRunResult, PipelineRunStatus
+from acceldata_sdk.models.job import CreateJob, JobMetadata, Node
+from acceldata_sdk.events.generic_event import GenericEvent
+
+# -------------------------
+# CONFIG - adapt to your env
+# -------------------------
+# Acceldata / ADOC
+ACCELDATA_URL = os.environ.get("ACCELDATA_URL", "https://torch.acceldata.local")
+ACCELDATA_ACCESS_KEY = os.environ.get("ACCELDATA_ACCESS_KEY", "YOUR_ACCESS_KEY")
+ACCELDATA_SECRET_KEY = os.environ.get("ACCELDATA_SECRET_KEY", "YOUR_SECRET_KEY")
+ACCELDATA_DO_VERSION_CHECK = False  # set True if you want the SDK to version-check
+
+# Pipeline identity in Acceldata
+PIPELINE_UID = os.environ.get("PIPELINE_UID", "autosys_import_pipeline")
+PIPELINE_NAME = os.environ.get("PIPELINE_NAME", "AutoSys Historical Import Pipeline")
+PIPELINE_DESCRIPTION = "Imported historical AutoSys job runs"
+
+# AutoSys REST API - adapt host & auth
+AUTOSYS_BASE = os.environ.get("AUTOSYS_BASE", "https://autosys.example.com:9443/AEWS")
+AUTOSYS_USER = os.environ.get("AUTOSYS_USER", "autosys_user")
+AUTOSYS_PASS = os.environ.get("AUTOSYS_PASS", "autosys_pass")
+# Example filter: name prefix or application
+AUTOSYS_JOB_FILTER = os.environ.get("AUTOSYS_JOB_FILTER", "name=MYAPP*")
+# Date range for history (ISO or None)
+HISTORY_FROM = os.environ.get("HISTORY_FROM", None)  # e.g. "2025-07-01T00:00:00Z"
+HISTORY_TO   = os.environ.get("HISTORY_TO", None)    # e.g. "2025-07-31T23:59:59Z"
+
+# Use autorep CLI fallback if REST isn't available
+USE_AUTOREP_FALLBACK = os.environ.get("USE_AUTOREP_FALLBACK", "false").lower() == "true"
+
+# Logging
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("autosys-adoc-ingest")
+
+# -------------------------
+# Helper: AutoSys REST calls
+# -------------------------
+def autosys_get_jobs(session, filter_expr=None):
+    """
+    Fetch jobs list (job definitions) from AutoSys via REST.
+    Returns list of job dicts (fields depend on AutoSys version).
+    Fallback: raise requests.HTTPError if not available.
+    """
+    url = f"{AUTOSYS_BASE}/jil/job"  # some setups use /jil/job?name=...
+    params = {}
+    if filter_expr:
+        # Some AEWS endpoints accept filter as ?filter=<expr>, sometimes name=...
+        params["filter"] = filter_expr
+    log.info("Querying AutoSys jobs: %s %s", url, params)
+    resp = session.get(url, params=params, timeout=30, verify=False)
+    resp.raise_for_status()
+    data = resp.json()
+    # The structure varies: if response wraps in 'jobs' or 'data', adapt here.
+    # We'll try common shapes:
+    if isinstance(data, dict) and ("jobs" in data):
+        return data["jobs"]
+    return data
+
+def autosys_get_job_runs(session, job_name, from_ts=None, to_ts=None, limit=1000):
+    """
+    Fetch historical runs for a particular job.
+    Uses the job-run-info endpoint which many AutoSys installations provide.
+    Adjust query params for your AutoSys version.
+    """
+    url = f"{AUTOSYS_BASE}/job-run-info"
+    params = {"filter": f"name={job_name}", "count": limit}
+    # Some versions accept start/due filters; adapt as needed:
+    if from_ts:
+        params["from"] = from_ts
+    if to_ts:
+        params["to"] = to_ts
+    log.info("Querying AutoSys job runs for %s", job_name)
+    resp = session.get(url, params=params, timeout=30, verify=False)
+    resp.raise_for_status()
+    return resp.json()
+
+# -------------------------
+# Helper: Autorep fallback (if REST not available)
+# -------------------------
+import subprocess, shlex, json
+
+def autorep_job_runs(job_name, runs_back=50):
+    """
+    Uses autorep -J <job> -r <N> to get last N runs. Output parsing depends on autorep formatting.
+    This is a fallback for older AutoSys setups (requires autorep in PATH and permissions).
+    """
+    cmd = f"autorep -J {shlex.quote(job_name)} -r {runs_back}"
+    log.info("Running autorep: %s", cmd)
+    try:
+        proc = subprocess.run(shlex.split(cmd), capture_output=True, text=True, check=True)
+        out = proc.stdout
+        # Parsing autorep output is environment-dependent. Here we attempt to extract run lines
+        # Example autorep run line: 05/03/2024 05:12:27  05/03/2024 05:37:33  SU    24979755/1  0
+        runs = []
+        for line in out.splitlines():
+            # crude parse: find lines with status tokens like SU, FA, RU, etc
+            if " SU " in line or " FA " in line or "RU" in line or "AC" in line or "TE" in line:
+                parts = line.split()
+                # attempt extraction
+                try:
+                    start_str = parts[0] + " " + parts[1]
+                    end_str = parts[2] + " " + parts[3]
+                    status = parts[4]
+                    runs.append({
+                        "start_time": date_parser.parse(start_str),
+                        "end_time": date_parser.parse(end_str) if parts[2] != "-" else None,
+                        "status": status
+                    })
+                except Exception:
+                    continue
+        return runs
+    except Exception as e:
+        log.exception("autorep failed: %s", e)
+        return []
+
+# -------------------------
+# Acceldata helpers
+# -------------------------
+def create_torch_client():
+    log.info("Creating TorchClient for Acceldata: %s", ACCELDATA_URL)
+    client = TorchClient(url=ACCELDATA_URL,
+                         access_key=ACCELDATA_ACCESS_KEY,
+                         secret_key=ACCELDATA_SECRET_KEY,
+                         do_version_check=ACCELDATA_DO_VERSION_CHECK)
+    return client
+
+def ensure_pipeline(torch_client):
+    """
+    Get pipeline by UID if exists, otherwise create it.
+    Returns pipeline_response object (as returned by torch_client.create_pipeline)
+    """
+    # Try get pipeline
+    try:
+        existing = torch_client.get_pipeline(PIPELINE_UID)
+        log.info("Found existing pipeline: %s", PIPELINE_UID)
+        return existing
+    except Exception:
+        log.info("Pipeline not found, creating: %s", PIPELINE_UID)
+        pipeline = CreatePipeline(
+            uid=PIPELINE_UID,
+            name=PIPELINE_NAME,
+            description=PIPELINE_DESCRIPTION,
+            meta=PipelineMetadata := None,  # optional; avoid requiring extra import
+            # We can pass PipelineMetadata if desired: PipelineMetadata('owner', ... )
+        )
+        resp = torch_client.create_pipeline(pipeline=pipeline)
+        return resp
+
+# -------------------------
+# Main ingestion logic
+# -------------------------
+def ingest_historical_runs():
+    session = requests.Session()
+    session.auth = (AUTOSYS_USER, AUTOSYS_PASS)
+    # optionally disable warnings for self-signed certs (verify=False used above)
+    requests.packages.urllib3.disable_warnings()
+
+    torch_client = create_torch_client()
+
+    # Ensure or create pipeline object
+    pipeline_resp = None
+    try:
+        # Try get pipeline by UID
+        pipeline_resp = torch_client.get_pipeline(PIPELINE_UID)
+        log.info("Using existing pipeline object")
+    except Exception:
+        log.info("Creating new pipeline in Acceldata")
+        from acceldata_sdk.models.pipeline import PipelineMetadata
+        pmeta = PipelineMetadata("autosys-owner", "autosys-import-script", "")
+        pipeline = CreatePipeline(uid=PIPELINE_UID, name=PIPELINE_NAME, description=PIPELINE_DESCRIPTION, meta=pmeta)
+        pipeline_resp = torch_client.create_pipeline(pipeline=pipeline)
+
+    # Create a fresh pipeline run for this import
+    cont_id = f"autosys-historical-import-{int(time.time())}"
+    pipeline_run = pipeline_resp.create_pipeline_run(continuation_id=cont_id)
+    log.info("Created pipeline run id: %s", getattr(pipeline_run, "id", "<no-id>"))
+
+    # 1) Get list of jobs to import
+    jobs = []
+    try:
+        jobs = autosys_get_jobs(session, filter_expr=AUTOSYS_JOB_FILTER)
+    except Exception as e:
+        log.warning("AutoSys REST jobs query failed: %s", e)
+        if USE_AUTOREP_FALLBACK:
+            log.info("Falling back to autorep listing (you must provide job names or pattern).")
+            # fallback: user should supply list of job names (not implemented auto-discovery here)
+            jobs = []  # implement your fallback
+        else:
+            raise
+
+    # Normalise jobs list to names (depending on API shape)
+    job_names = []
+    for j in jobs:
+        if isinstance(j, dict):
+            # common field names: 'name', 'job_name', 'jobName'
+            name = j.get("name") or j.get("job_name") or j.get("jobName") or j.get("uid")
+            if name:
+                job_names.append(name)
+        elif isinstance(j, str):
+            job_names.append(j)
+
+    # Deduplicate
+    job_names = sorted(list(set(job_names)))
+    log.info("Found %d jobs to import", len(job_names))
+
+    # For each job: create job in pipeline (bounded_by_span True)
+    created_jobs_map = {}
+    for job_name in job_names:
+        try:
+            # Create job under pipeline_run (pipeline_run.create_job doesn't require pipeline_run_id)
+            job_obj = CreateJob(
+                uid=job_name,
+                name=job_name,
+                description=f"Imported AutoSys job {job_name}",
+                inputs=[Node(asset_uid="")],  # optional inputs
+                outputs=[],
+                meta=JobMetadata := None,  # if you want to set owner/source etc
+                context={"source": "autosys"}
+            )
+            # pipeline_run.create_job exists per docs; use pipeline_run object
+            job_resp = pipeline_run.create_job(job_obj)
+            created_jobs_map[job_name] = job_resp
+            log.info("Created job object in pipeline run: %s", job_name)
+        except Exception as e:
+            log.exception("Create job %s failed: %s", job_name, e)
+            # try if job already exists (get from server)
+            try:
+                job_resp = torch_client.get_job(job_name)
+                created_jobs_map[job_name] = job_resp
+            except Exception:
+                continue
+
+    # For each job, fetch history and create spans per run
+    for job_name in job_names:
+        log.info("Processing history for job: %s", job_name)
+        runs = []
+        try:
+            raw_runs = autosys_get_job_runs(session, job_name, from_ts=HISTORY_FROM, to_ts=HISTORY_TO)
+            # The structure of job-run-info varies. We'll try to normalize:
+            # If raw_runs is dict with 'runs' or 'jobRuns', extract
+            if isinstance(raw_runs, dict):
+                if "runs" in raw_runs:
+                    runs = raw_runs["runs"]
+                elif "jobRuns" in raw_runs:
+                    runs = raw_runs["jobRuns"]
+                else:
+                    # maybe raw_runs is the single job run
+                    runs = raw_runs.get("data") or [raw_runs]
+            elif isinstance(raw_runs, list):
+                runs = raw_runs
+            else:
+                runs = []
+        except Exception as e:
+            log.warning("Failed to get job runs via REST for %s: %s", job_name, e)
+            if USE_AUTOREP_FALLBACK:
+                runs = autorep_job_runs(job_name, runs_back=50)
+            else:
+                runs = []
+
+        # Normalize each run into {run_id, start_time (ISO), end_time (ISO or None), status}
+        normalized_runs = []
+        for r in runs:
+            try:
+                # Adapt common fields: 'start_time', 'end_time', 'status', 'run_id', 'instance_id', 'start_time'
+                if isinstance(r, dict):
+                    start = r.get("start_time") or r.get("startTime") or r.get("running_time") or r.get("runningTime")
+                    end = r.get("end_time") or r.get("endTime") or r.get("completion_time")
+                    status = r.get("status") or r.get("run_status") or r.get("job_status") or r.get("statusName")
+                    run_id = r.get("run_id") or r.get("instance") or r.get("id") or str(uuid.uuid4())
+                    # parse when possible
+                    if isinstance(start, str):
+                        start_dt = date_parser.parse(start)
+                    elif isinstance(start, (int, float)):
+                        start_dt = datetime.fromtimestamp(start/1000 if start>1e9 else start, tz=timezone.utc)
+                    else:
+                        start_dt = None
+
+                    if isinstance(end, str):
+                        end_dt = date_parser.parse(end)
+                    elif isinstance(end, (int, float)):
+                        end_dt = datetime.fromtimestamp(end/1000 if end>1e9 else end, tz=timezone.utc)
+                    else:
+                        end_dt = None
+
+                    normalized_runs.append({"run_id": run_id, "start": start_dt, "end": end_dt, "status": status})
+                else:
+                    # if it's already a parsed object from autorep fallback
+                    normalized_runs.append(r)
+            except Exception:
+                continue
+
+        # Sort runs chronologically (oldest first)
+        normalized_runs = sorted([r for r in normalized_runs if r.get("start")], key=lambda x: x["start"])
+
+        # Create spans for these runs
+        for idx, run in enumerate(normalized_runs):
+            # generate a unique span uid using job_name + run_id
+            run_id = run.get("run_id") or f"{job_name}-{idx}-{int(time.time())}"
+            span_uid = f"{job_name}::{run_id}"
+            start_ts = run.get("start")
+            end_ts = run.get("end")
+            status = (run.get("status") or "").upper() if run.get("status") else "UNKNOWN"
+
+            try:
+                # create span under this pipeline_run
+                span = pipeline_run.create_span(uid=span_uid)
+                # send context event with metadata (client_time, run_id, start/end)
+                context_data = {
+                    "job_name": job_name,
+                    "run_id": run_id,
+                    "start_time": start_ts.isoformat() if start_ts else None,
+                    "end_time": end_ts.isoformat() if end_ts else None,
+                    "status": status
+                }
+
+                # GenericEvent allows us to store arbitrary context for the span
+                evt = GenericEvent(context_data=context_data, event_uid=f"autosys.run.{run_id}")
+                span.send_event(evt)
+
+                # Mark span as failed or ended accordingly
+                if status in ("SU", "SUCCESS", "OK", "COMPLETED"):
+                    # Optionally set pipeline run result/time-range; here we just end the span
+                    span.end()
+                    log.info("Ended span %s -> SUCCESS", span_uid)
+                else:
+                    # Mark failure
+                    span.failed()
+                    log.info("Ended span %s -> FAILURE", span_uid)
+
+                # Optionally sleep a little to avoid rate-limiting
+                time.sleep(0.1)
+            except Exception as e:
+                log.exception("Span creation/finish failed for %s run %s: %s", job_name, run_id, e)
+                continue
+
+    # After all spans created, optionally update pipeline_run to COMPLETED
+    try:
+        pipeline_run.update_pipeline_run(context_data={"imported_at": datetime.now(timezone.utc).isoformat()},
+                                         result=PipelineRunResult.SUCCESS,
+                                         status=PipelineRunStatus.COMPLETED)
+        log.info("Updated pipeline run status to COMPLETED")
+    except Exception as e:
+        log.warning("Could not update pipeline run: %s", e)
+
+    log.info("Historical import complete.")
+
+# Entrypoint
+if __name__ == "__main__":
+    ingest_historical_runs()
