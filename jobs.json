@@ -1,0 +1,10 @@
+{
+  "pipeline_uid": "my_autosys_pipeline",
+  "pipeline_name": "My AutoSys Pipeline",
+  "jobs": {
+    "JobA": { "depends_on": [] },
+    "JobB": { "depends_on": ["JobA"] },
+    "JobC": { "depends_on": ["JobA"] },
+    "JobD": { "depends_on": ["JobB"] }
+  }
+}
