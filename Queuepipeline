@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+import os
+import json
+import time
+import argparse
+import logging
+import threading
+from queue import Queue
+from typing import Dict, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+# =========================
+# Acceldata SDK (adjust names if needed)
+# =========================
+# Assumed SDK surface:
+# - PipelineClient(base_url, api_key)
+# - create_pipeline_run(pipeline_name) -> continuation_id
+# - add_node(run_id, node_id, name, stage, status, metadata)
+# - update_node_status(run_id, node_id, status)
+# - update_node_metadata(run_id, node_id, metadata_dict)
+# - get_nodes(run_id) -> list[{"id": "...", "name": "...", "stage": 1, ...}]
+# - set_edge(run_id, from_node_id, to_node_id, status)
+# - mark_run_status(run_id, status)  # optional
+# - get_run_status(run_id) -> "RUNNING"/"COMPLETED"/"FAILED"
+from acceldata_sdk.pipeline import PipelineClient, NodeStatus, EdgeStatus  # <- replace with your real imports
+
+# =========================
+# Config (env overrides)
+# =========================
+ACCELDATA_URL = os.getenv("ACCELDATA_URL", "https://acceldata.example.com")
+ACCELDATA_KEY = os.getenv("ACCELDATA_KEY", "YOUR_ACCELDATA_API_KEY")
+PIPELINE_NAME_TODAY = os.getenv("PIPELINE_NAME_TODAY", "AutoSys - Today")
+PIPELINE_NAME_PREV  = os.getenv("PIPELINE_NAME_PREV",  "AutoSys - Prev Incomplete")
+
+RUNS_FILE = os.getenv("RUNS_FILE", "pipeline_runs.json")
+JOBS_FILE = os.getenv("JOBS_FILE", "jobs.json")
+MAX_THREADS = int(os.getenv("MAX_THREADS", "10"))
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "30"))
+
+# AEWS
+AEWS_BASE = os.getenv("AEWS_BASE", "https://autosys.company.com")
+AEWS_VERIFY = os.getenv("AEWS_VERIFY", "false").lower() == "true"
+AEWS_BASIC = os.getenv("AEWS_BASIC", "")  # base64(user:pass)
+# Job-level proxy is optional — set if needed for some jobs
+PROXIES = {
+    # "http": "http://proxy:8080",
+    # "https": "http://proxy:8080"
+}
+
+LOGICAL_TZ = os.getenv("LOGICAL_TZ", "Asia/Kolkata")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+log = logging.getLogger("autosys-acceldata")
+
+# =========================
+# Helpers: JSON journal
+# =========================
+_lock = threading.Lock()
+
+def _read_runs() -> List[Dict]:
+    if not os.path.exists(RUNS_FILE):
+        return []
+    with open(RUNS_FILE, "r", encoding="utf-8") as f:
+        try:
+            return json.load(f)
+        except json.JSONDecodeError:
+            return []
+
+def _write_runs(runs: List[Dict]) -> None:
+    with _lock:
+        with open(RUNS_FILE, "w", encoding="utf-8") as f:
+            json.dump(runs, f, indent=2)
+
+def _upsert_run(rec: Dict) -> None:
+    runs = _read_runs()
+    for i, r in enumerate(runs):
+        if r["uid"] == rec["uid"]:
+            runs[i] = rec
+            _write_runs(runs)
+            return
+    runs.append(rec)
+    _write_runs(runs)
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+# =========================
+# Time helpers
+# =========================
+def today_bounds_utc(tz_name: str) -> Tuple[str, str, str]:
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(tz_name)
+    now = datetime.now(tz)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1) - timedelta(microseconds=1)
+    start_utc = start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    end_utc = end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return start_utc, end_utc, start.strftime("%Y-%m-%d")
+
+def parse_ymd(iso_str: Optional[str], tz_name: str) -> Optional[str]:
+    if not iso_str:
+        return None
+    s = iso_str.rstrip("Z")
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+            break
+        except ValueError:
+            dt = None
+    if dt is None:
+        return None
+    from zoneinfo import ZoneInfo
+    return dt.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+
+# =========================
+# AutoSys AEWS calls (adjust endpoints/fields if different)
+# =========================
+def aews_headers() -> Dict[str, str]:
+    h = {"Accept": "application/json", "User-Agent": "python-requests"}
+    if AEWS_BASIC:
+        h["Authorization"] = f"Basic {AEWS_BASIC}"
+    return h
+
+def aews_get_latest_run(job_name: str, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> Optional[Dict]:
+    """
+    GET /AEWS/v1/jobRun?jobName=...&order=DESC&maxResults=1[&startTimeFrom=...&startTimeTo=...]
+    Returns latest run dict or None.
+    """
+    url = f"{AEWS_BASE.rstrip('/')}/AEWS/v1/jobRun"
+    params = {"jobName": job_name, "order": "DESC", "maxResults": 1}
+    if start_iso and end_iso:
+        params["startTimeFrom"] = start_iso
+        params["startTimeTo"] = end_iso
+    try:
+        r = requests.get(url, headers=aews_headers(), params=params, verify=AEWS_VERIFY, proxies=PROXIES, timeout=20)
+        if r.status_code != 200:
+            log.warning("AEWS %s -> %s: %s", job_name, r.status_code, r.text[:200])
+            return None
+        data = r.json()
+        runs = data.get("jobRuns") or []
+        return runs[0] if runs else None
+    except requests.RequestException as e:
+        log.error("AEWS error for %s: %s", job_name, e)
+        return None
+
+# =========================
+# Status mapping
+# =========================
+INCOMPLETE_STATES = {"RUNNING", "QUE_WAIT", "WAIT_REPLY", "STARTING", "READY", "RESTART_PENDING"}
+
+def autosys_code_to_text(code: Optional[int]) -> str:
+    mapping = {
+        1: "INACTIVE", 2: "ACTIVATED", 3: "STARTING", 4: "RUNNING", 5: "SUCCESS", 6: "FAILURE",
+        7: "TERMINATED", 8: "RESTART", 9: "ON_HOLD", 10: "ON_ICE", 11: "RESTART_PENDING",
+        12: "QUE_WAIT", 13: "WAIT_REPLY", 14: "SUSPENDED", 15: "READY", 16: "STARTING_FAILURE",
+        17: "TERMINATED_SUCCESS"
+    }
+    return mapping.get(code, f"UNKNOWN_{code}")
+
+def autosys_code_to_node_status(code: Optional[int]) -> NodeStatus:
+    if code is None:
+        return NodeStatus.UNKNOWN
+    return {
+        5: NodeStatus.SUCCESS,
+        17: NodeStatus.SUCCESS,
+        6: NodeStatus.FAILED,
+        7: NodeStatus.FAILED,
+        16: NodeStatus.FAILED,
+        4: NodeStatus.RUNNING,
+        3: NodeStatus.RUNNING,
+        12: NodeStatus.PENDING,
+        11: NodeStatus.PENDING,
+        15: NodeStatus.READY,
+        9: NodeStatus.PAUSED,
+        10: NodeStatus.PAUSED,
+        14: NodeStatus.PAUSED,
+        2: NodeStatus.READY,
+        1: NodeStatus.UNKNOWN
+    }.get(code, NodeStatus.UNKNOWN)
+
+def is_terminal(code: Optional[int]) -> bool:
+    return code in (5, 6, 7, 16, 17)  # SUCCESS/FAILURE/TERMINATED/STARTING_FAILURE/TERMINATED_SUCCESS
+
+# =========================
+# Acceldata helpers
+# =========================
+client = PipelineClient(base_url=ACCELDATA_URL, api_key=ACCELDATA_KEY)
+
+def ensure_nodes_and_edges(run_id: str, job_cfg: Dict[str, Dict]) -> None:
+    """
+    Create nodes if not exist, and stage dependencies as edges.
+    """
+    # Add nodes
+    for job, meta in job_cfg.items():
+        stage = int(meta["stage"])
+        client.add_node(
+            run_id=run_id,
+            node_id=job,
+            name=job,
+            stage=stage,
+            status=NodeStatus.PENDING,
+            metadata={"frequency": meta["frequency"], "created_at": _now_iso()}
+        )
+    # Stage edges: Stage N -> Stage N+1 (fully connected)
+    stages: Dict[int, List[str]] = {}
+    for job, meta in job_cfg.items():
+        stages.setdefault(int(meta["stage"]), []).append(job)
+    ordered = sorted(stages.keys())
+    for i in range(len(ordered) - 1):
+        for left in stages[ordered[i]]:
+            for right in stages[ordered[i + 1]]:
+                client.set_edge(run_id, left, right, EdgeStatus.ACTIVE)
+
+def update_node_from_aews(run_id: str, job: str, tz_name: str) -> Tuple[NodeStatus, str]:
+    """
+    Pull latest AEWS run for the job (no date filter; caller decides daily vs weekly/monthly),
+    then update node status+metadata in Acceldata.
+    Returns (status, ymd_of_start) for classification.
+    """
+    run = aews_get_latest_run(job)
+    if not run:
+        return (NodeStatus.UNKNOWN, "")
+    code = run.get("status")
+    status_text = autosys_code_to_text(code)
+    node_status = autosys_code_to_node_status(code)
+    start = run.get("startTime")
+    end = run.get("endTime")
+    ymd = parse_ymd(start, tz_name) or ""
+    client.update_node_status(run_id, job, node_status)
+    client.update_node_metadata(run_id, job, {
+        "autosys_status_text": status_text,
+        "autosys_status_code": code,
+        "start_time": start,
+        "end_time": end,
+        "duration_sec": _duration_sec(start, end)
+    })
+    return (node_status, ymd)
+
+def _duration_sec(start: Optional[str], end: Optional[str]) -> Optional[int]:
+    if not start or not end:
+        return None
+    s = datetime.fromisoformat(start.replace("Z", "+00:00"))
+    e = datetime.fromisoformat(end.replace("Z", "+00:00"))
+    return int((e - s).total_seconds())
+
+# =========================
+# START mode (AutoSys Job 1)
+# =========================
+def start_pipeline_run(pipeline_name: str) -> str:
+    """
+    Creates a new pipeline execution (continuation_id), persists to JSON, returns uid.
+    """
+    uid = client.create_pipeline_run(pipeline_name)  # <-- returns continuation_id / execution UID
+    rec = {
+        "uid": uid,
+        "pipeline_name": pipeline_name,
+        "date": datetime.now().astimezone().strftime("%Y-%m-%d"),
+        "status": "RUNNING",
+        "created_at": _now_iso(),
+        "last_update": _now_iso()
+    }
+    _upsert_run(rec)
+    log.info("Started run %s for %s", uid, pipeline_name)
+    return uid
+
+# =========================
+# TRACK mode (AutoSys Job 2) with Thread Pool
+# =========================
+def track_worker(q: Queue, tz_name: str, job_cfg: Dict[str, Dict]):
+    while True:
+        item = q.get()
+        if item is None:
+            q.task_done()
+            return
+        try:
+            uid = item["uid"]
+            # Update all nodes in this run
+            for job in job_cfg.keys():
+                status, _ymd = update_node_from_aews(uid, job, tz_name)
+                # (optional) you can add per-stage edge status updates here based on aggregate
+            # Mark run if all nodes are terminal
+            if _all_nodes_terminal(uid):
+                client.mark_run_status(uid, "COMPLETED")
+                _set_run_status(uid, "COMPLETED")
+            else:
+                _touch_run(uid)
+        except Exception as e:
+            log.exception("Worker error: %s", e)
+        finally:
+            q.task_done()
+
+def _all_nodes_terminal(run_id: str) -> bool:
+    nodes = client.get_nodes(run_id)
+    for n in nodes:
+        if n.get("status") not in {NodeStatus.SUCCESS, NodeStatus.FAILED}:
+            return False
+    return True
+
+def _set_run_status(uid: str, status: str) -> None:
+    runs = _read_runs()
+    for r in runs:
+        if r["uid"] == uid:
+            r["status"] = status
+            r["last_update"] = _now_iso()
+            _write_runs(runs)
+            return
+
+def _touch_run(uid: str) -> None:
+    runs = _read_runs()
+    for r in runs:
+        if r["uid"] == uid:
+            r["last_update"] = _now_iso()
+            _write_runs(runs)
+            return
+
+def enqueue_active_runs(q: Queue) -> int:
+    runs = _read_runs()
+    count = 0
+    for r in runs:
+        if r.get("status") == "RUNNING":
+            q.put(r)
+            count += 1
+    return count
+
+# =========================
+# CLI
+# =========================
+def main():
+    parser = argparse.ArgumentParser(description="AutoSys ↔ Acceldata runner")
+    parser.add_argument("--mode", choices=["start", "track"], required=True)
+    parser.add_argument("--pipeline", choices=["today", "prev"], default="today")
+    args = parser.parse_args()
+
+    # Load jobs
+    with open(JOBS_FILE, "r", encoding="utf-8") as f:
+        job_cfg = json.load(f)
+
+    if args.mode == "start":
+        # Choose pipeline by intent
+        pipeline_name = PIPELINE_NAME_TODAY if args.pipeline == "today" else PIPELINE_NAME_PREV
+        uid = start_pipeline_run(pipeline_name)
+        # Ensure DAG nodes & edges exist for this run
+        ensure_nodes_and_edges(uid, job_cfg)
+        print(uid)
+        return
+
+    # TRACK mode
+    q: Queue = Queue()
+    threads: List[threading.Thread] = []
+    for i in range(MAX_THREADS):
+        t = threading.Thread(target=track_worker, args=(q, LOGICAL_TZ, job_cfg), name=f"tracker-{i+1}", daemon=True)
+        t.start()
+        threads.append(t)
+
+    while True:
+        enq = enqueue_active_runs(q)
+        log.info("Enqueued %d active runs; sleeping %ss", enq, POLL_SECONDS)
+        time.sleep(POLL_SECONDS)
+        # The queue drains continuously as threads work
+
+if __name__ == "__main__":
+    main()
