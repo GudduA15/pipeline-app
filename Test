@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+import os
+import json
+import time
+import logging
+from enum import Enum
+from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+
+import requests
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo  # Python 3.9+
+
+# =========================
+# CONFIG (env overrides allowed)
+# =========================
+CONFIG = {
+    # AEWS base (443 by default if omitted)
+    "AEWS_BASE": os.getenv("AEWS_BASE", "https://autosys.company.com"),
+    "AEWS_VERIFY_SSL": os.getenv("AEWS_VERIFY_SSL", "false").lower() == "true",
+    # Use either BASIC token OR username/password
+    "AEWS_BASIC_TOKEN": os.getenv("AEWS_BASIC_TOKEN", ""),   # base64(user:pass)
+    "AEWS_USERNAME": os.getenv("AEWS_USERNAME", ""),
+    "AEWS_PASSWORD": os.getenv("AEWS_PASSWORD", ""),
+    # Proxies: leave {} to bypass for AEWS
+    "AEWS_PROXIES": {},
+
+    # Timezone whose “today” you care about (default Asia/Kolkata)
+    "LOGICAL_TZ": os.getenv("LOGICAL_TZ", "Asia/Kolkata"),
+
+    # Jobs file
+    "JOBS_FILE": os.getenv("JOBS_FILE", "jobs.json"),
+
+    # Refresh interval (seconds)
+    "REFRESH_SECONDS": int(os.getenv("REFRESH_SECONDS", "60")),
+
+    # Acceldata
+    "ACCELDATA_API_URL": os.getenv("ACCELDATA_API_URL", "https://acceldata.example.com/api"),
+    "ACCELDATA_API_KEY": os.getenv("ACCELDATA_API_KEY", "YOUR_ACCELDATA_API_KEY"),
+    "PIPELINE_TODAY_NAME": os.getenv("PIPELINE_TODAY_NAME", "AutoSys Pipeline - Today"),
+    "PIPELINE_PREV_NAME": os.getenv("PIPELINE_PREV_NAME", "AutoSys Pipeline - Prev Incomplete"),
+}
+
+# =========================
+# LOGGING
+# =========================
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+log = logging.getLogger("autosys-acceldata")
+
+# =========================
+# AutoSys states & mapping
+# =========================
+class AutoSysJobState(Enum):
+    INACTIVE = 1
+    ACTIVATED = 2
+    STARTING = 3
+    RUNNING = 4
+    SUCCESS = 5
+    FAILURE = 6
+    TERMINATED = 7
+    RESTART = 8
+    ON_HOLD = 9
+    ON_ICE = 10
+    RESTART_PENDING = 11
+    QUE_WAIT = 12
+    WAIT_REPLY = 13
+    SUSPENDED = 14
+    READY = 15
+    STARTING_FAILURE = 16
+    TERMINATED_SUCCESS = 17
+
+    @classmethod
+    def name_for(cls, code: int) -> str:
+        try:
+            return cls(code).name
+        except Exception:
+            return f"UNKNOWN_STATE_{code}"
+
+INCOMPLETE_STATES = {
+    "RUNNING", "QUE_WAIT", "WAIT_REPLY", "STARTING", "READY", "RESTART_PENDING"
+}
+
+def to_acceldata_status(code: Optional[int]) -> str:
+    if code is None:
+        return "UNKNOWN"
+    mapping = {
+        AutoSysJobState.SUCCESS.value: "SUCCESS",
+        AutoSysJobState.RUNNING.value: "RUNNING",
+        AutoSysJobState.FAILURE.value: "FAILED",
+        AutoSysJobState.TERMINATED.value: "FAILED",
+        AutoSysJobState.STARTING.value: "RUNNING",
+        AutoSysJobState.QUE_WAIT.value: "QUEUED",
+        AutoSysJobState.READY.value: "READY",
+        AutoSysJobState.ON_HOLD.value: "ON_HOLD",
+        AutoSysJobState.ON_ICE.value: "ON_ICE",
+        AutoSysJobState.SUSPENDED.value: "SUSPENDED",
+        AutoSysJobState.RESTART.value: "RUNNING",
+        AutoSysJobState.RESTART_PENDING.value: "QUEUED",
+        AutoSysJobState.STARTING_FAILURE.value: "FAILED",
+        AutoSysJobState.WAIT_REPLY.value: "WAITING",
+        AutoSysJobState.ACTIVATED.value: "READY",
+        AutoSysJobState.INACTIVE.value: "INACTIVE",
+        AutoSysJobState.TERMINATED_SUCCESS.value: "SUCCESS",
+    }
+    return mapping.get(code, "UNKNOWN")
+
+# =========================
+# Time helpers
+# =========================
+def today_window_in_utc(tz_name: str) -> Tuple[str, str, str]:
+    """
+    Return (start_iso_utc, end_iso_utc, today_ymd_in_tz) for the given logical timezone.
+    We build 'today' by tz, then convert to UTC ISO strings for AEWS filters.
+    """
+    tz = ZoneInfo(tz_name)
+    now_tz = datetime.now(tz)
+    start_tz = now_tz.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_tz = start_tz + timedelta(days=1) - timedelta(microseconds=1)
+
+    # Convert to UTC and format ISO without offset (Z)
+    start_utc = start_tz.astimezone(ZoneInfo("UTC"))
+    end_utc = end_tz.astimezone(ZoneInfo("UTC"))
+
+    # AEWS generally accepts ISO8601 with 'Z'
+    start_iso = start_utc.replace(tzinfo=None).isoformat() + "Z"
+    end_iso = end_utc.replace(tzinfo=None).isoformat() + "Z"
+    return start_iso, end_iso, start_tz.strftime("%Y-%m-%d")
+
+def ymd_from_iso(iso_str: Optional[str], tz_name: str) -> Optional[str]:
+    """
+    Parse AEWS ISO timestamp (with or without Z) and return date (YYYY-MM-DD) in the given tz.
+    """
+    if not iso_str:
+        return None
+    s = iso_str.rstrip("Z")
+    # Allow fractional seconds
+    fmt_variants = ["%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"]
+    dt_naive = None
+    for fmt in fmt_variants:
+        try:
+            dt_naive = datetime.strptime(s, fmt)
+            break
+        except ValueError:
+            continue
+    if dt_naive is None:
+        return None
+    # Assume input times are UTC (AEWS commonly returns Zulu). If not, adjust as needed.
+    dt_utc = dt_naive.replace(tzinfo=ZoneInfo("UTC"))
+    dt_tz = dt_utc.astimezone(ZoneInfo(tz_name))
+    return dt_tz.strftime("%Y-%m-%d")
+
+# =========================
+# AEWS client
+# =========================
+@dataclass
+class AEWSClient:
+    base: str
+    verify_ssl: bool
+    basic_token: str = ""
+    username: str = ""
+    password: str = ""
+    proxies: Optional[Dict[str, str]] = None
+
+    def __post_init__(self):
+        self.base = self.base.rstrip("/")
+        self.session = requests.Session()
+        self.proxies = self.proxies or {}
+        if not self.verify_ssl:
+            requests.packages.urllib3.disable_warnings()
+
+    def _headers(self) -> Dict[str, str]:
+        h = {"Accept": "application/json", "User-Agent": "curl/8.5.0"}
+        if self.basic_token:
+            h["Authorization"] = f"Basic {self.basic_token}"
+        return h
+
+    def get_latest_run(self, job_name: str, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> Optional[Dict]:
+        """
+        Call /AEWS/v1/jobRun with optional startTimeFrom/To filter.
+        Returns the latest run dict or None.
+        """
+        url = f"{self.base}/AEWS/v1/jobRun"
+        params = {"jobName": job_name, "maxResults": 1, "order": "DESC"}
+        if start_iso and end_iso:
+            params["startTimeFrom"] = start_iso
+            params["startTimeTo"] = end_iso
+
+        auth = None
+        if not self.basic_token and self.username and self.password:
+            auth = requests.auth.HTTPBasicAuth(self.username, self.password)
+
+        try:
+            r = self.session.get(
+                url,
+                headers=self._headers(),
+                params=params,
+                auth=auth,
+                verify=self.verify_ssl,
+                timeout=20,
+                proxies=self.proxies,
+            )
+            if r.status_code != 200:
+                log.warning("AEWS %s -> HTTP %s: %s", job_name, r.status_code, r.text[:200])
+                return None
+            data = r.json()
+            runs = data.get("jobRuns") or []
+            return runs[0] if runs else None
+        except requests.RequestException as e:
+            log.error("AEWS error (%s): %s", job_name, e)
+            return None
+
+# =========================
+# Acceldata wrapper (wire your SDK here)
+# =========================
+class AcceldataPipeline:
+    """
+    Replace the marked methods with your real Acceldata SDK calls.
+    Everything else is fully wired.
+    """
+    def __init__(self, api_url: str, api_key: str, name: str):
+        self.api_url = api_url.rstrip("/")
+        self.api_key = api_key
+        self.name = name
+        self.nodes: Dict[str, Dict] = {}
+        self.edges: set[Tuple[str, str]] = set()
+        # TODO: connect your SDK client if needed
+
+    def ensure_pipeline(self):
+        # TODO: create/get pipeline in Acceldata
+        log.info("Pipeline ready: %s", self.name)
+
+    def ensure_node(self, job: str, stage: int):
+        if job not in self.nodes:
+            self.nodes[job] = {"stage": stage, "status": "UNKNOWN", "message": ""}
+            # TODO: upsert node in Acceldata
+            log.info("[%s] create node stage=%s", job, stage)
+
+    def set_dependencies(self, from_jobs: List[str], to_jobs: List[str]):
+        for f in from_jobs:
+            for t in to_jobs:
+                self.edges.add((f, t))
+                # TODO: add edge in Acceldata
+        if from_jobs and to_jobs:
+            log.info("Edges %s → %s", from_jobs, to_jobs)
+
+    def update_status(self, job: str, status: str, message: str = ""):
+        if job in self.nodes:
+            self.nodes[job]["status"] = status
+            self.nodes[job]["message"] = message
+        # TODO: call SDK to update node status/annotation
+        log.info("[%s] %s | %s", job, status, message)
+
+# =========================
+# Orchestrator
+# =========================
+def build_topology(pipe: AcceldataPipeline, job_cfg: Dict[str, Dict]):
+    pipe.ensure_pipeline()
+    # ensure nodes
+    for job, meta in job_cfg.items():
+        pipe.ensure_node(job, stage=int(meta["stage"]))
+    # dependencies by stage (Stage N → Stage N+1)
+    by_stage: Dict[int, List[str]] = {}
+    for job, meta in job_cfg.items():
+        by_stage.setdefault(int(meta["stage"]), []).append(job)
+    all_stages = sorted(by_stage.keys())
+    for i in range(len(all_stages) - 1):
+        pipe.set_dependencies(by_stage[all_stages[i]], by_stage[all_stages[i + 1]])
+
+def classify_jobs(
+    aews: AEWSClient,
+    job_cfg: Dict[str, Dict],
+    tz_name: str
+) -> Tuple[Dict[str, Dict], Dict[str, Dict]]:
+    """
+    Returns:
+      today_jobs[job] = {"stage": int, "status": str, "message": str}
+      prev_incomplete[job] = {...}
+    """
+    start_iso, end_iso, today_ymd = today_window_in_utc(tz_name)
+    today_jobs: Dict[str, Dict] = {}
+    prev_incomplete: Dict[str, Dict] = {}
+
+    for job, meta in job_cfg.items():
+        stage = int(meta["stage"])
+        freq = str(meta["frequency"]).lower()
+
+        # AEWS filter depends on frequency
+        run = None
+        if freq == "daily":
+            run = aews.get_latest_run(job, start_iso, end_iso)  # today only
+            # If nothing today, still check last run to decide prev_incomplete
+            last_any = aews.get_latest_run(job) if run is None else run
+        else:
+            # weekly/monthly: always latest regardless of date
+            last_any = aews.get_latest_run(job)
+            run = last_any  # for classification
+
+        if last_any is None:
+            # No history
+            continue
+
+        status_code = last_any.get("status")
+        status_text = AutoSysJobState.name_for(status_code) if isinstance(status_code, int) else str(status_code)
+        ad_status = to_acceldata_status(status_code)
+        start_time = last_any.get("startTime")
+        end_time = last_any.get("endTime")
+        run_ymd = ymd_from_iso(start_time, tz_name)
+
+        msg = f"{status_text} | start={start_time or '-'} end={end_time or '-'}"
+
+        # TODAY pipeline rule:
+        # - daily: include only if ran today
+        # - weekly/monthly: include if latest run is today
+        if run is not None and run_ymd == today_ymd:
+            today_jobs[job] = {"stage": stage, "status": ad_status, "message": msg}
+        else:
+            # PREV-INCOMPLETE rule: include if latest is earlier than today AND incomplete
+            if run_ymd is not None and run_ymd < today_ymd and status_text in INCOMPLETE_STATES:
+                prev_incomplete[job] = {"stage": stage, "status": ad_status, "message": msg}
+
+    return today_jobs, prev_incomplete
+
+def update_pipeline(pipe: AcceldataPipeline, jobs: Dict[str, Dict]):
+    for job, data in jobs.items():
+        pipe.ensure_node(job, data["stage"])
+        pipe.update_status(job, data["status"], data["message"])
+
+def main():
+    # Load jobs.json
+    with open(CONFIG["JOBS_FILE"], "r", encoding="utf-8") as f:
+        job_cfg = json.load(f)
+
+    # AEWS client
+    aews = AEWSClient(
+        base=CONFIG["AEWS_BASE"],
+        verify_ssl=CONFIG["AEWS_VERIFY_SSL"],
+        basic_token=CONFIG["AEWS_BASIC_TOKEN"],
+        username=CONFIG["AEWS_USERNAME"],
+        password=CONFIG["AEWS_PASSWORD"],
+        proxies=CONFIG["AEWS_PROXIES"],
+    )
+
+    # Two pipelines
+    pl_today = AcceldataPipeline(CONFIG["ACCELDATA_API_URL"], CONFIG["ACCELDATA_API_KEY"], CONFIG["PIPELINE_TODAY_NAME"])
+    pl_prev  = AcceldataPipeline(CONFIG["ACCELDATA_API_URL"], CONFIG["ACCELDATA_API_KEY"], CONFIG["PIPELINE_PREV_NAME"])
+
+    # Build topology once (same DAG for both)
+    build_topology(pl_today, job_cfg)
+    build_topology(pl_prev, job_cfg)
+
+    log.info("Live loop every %ss (TZ=%s)", CONFIG["REFRESH_SECONDS"], CONFIG["LOGICAL_TZ"])
+    try:
+        while True:
+            today_jobs, prev_incomplete = classify_jobs(aews, job_cfg, CONFIG["LOGICAL_TZ"])
+
+            # Clear statuses by re-ensuring nodes (optional). Here we just update the ones we classify.
+            update_pipeline(pl_today, today_jobs)
+            update_pipeline(pl_prev, prev_incomplete)
+
+            time.sleep(CONFIG["REFRESH_SECONDS"])
+    except KeyboardInterrupt:
+        log.info("Exiting...")
+
+if __name__ == "__main__":
+    main()
